@@ -1,10 +1,10 @@
 # GitHub 加速器 Pro
 
-> 一个 **58 KB 的单文件 Windows 程序**。点一下开关，浏览器直接输入 `github.com` 就能正常访问——不用改链接、不用粘网址、不用装 VPN。
+> 一个 **67 KB 的单文件 Windows 程序**。点一下开关，浏览器直接输入 `github.com` 就能正常访问——不用改链接、不用粘网址、不用装 VPN。
 
 ## ⬇️ 直接下载使用
 
-**[GitHubAccelPro-v1.0.0.zip](https://github.com/xk153243654/gh-accel-pro/releases/download/v1.0.0/GitHubAccelPro-v1.0.0.zip)** · 43 KB
+**[GitHubAccelPro-v1.1.0.zip](https://github.com/xk153243654/gh-accel-pro/releases/download/v1.1.0/GitHubAccelPro-v1.1.0.zip)** · 46 KB
 
 ```
 解压 → 右键 install.ps1「使用 PowerShell 运行」(管理员) → 双击 GitHubAccelPro.exe → 点「开启加速」
@@ -12,13 +12,17 @@
 
 安装脚本会自动生成证书、导入受信任根、写好 hosts。**不需要装 .NET，不需要 VPN。**
 
-其他版本与更新日志见 [Releases](https://github.com/xk153243654/gh-accel-pro/releases)。
+> **从 v1.0.0 升级的用户注意**：旧版会把 hosts 写乱。升级前先清掉 `hosts` 里所有 `IP github.com` 行和 `# >>> GitHub加速器Pro >>>` 标记块，再装新版。详见 [CHANGELOG](CHANGELOG.md)。
+
+每个版本的详细改动见 **[CHANGELOG.md](CHANGELOG.md)**。
 
 ---
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)]()
 [![.NET](https://img.shields.io/badge/.NET%20Framework-4.x-purple)]()
-[![Size](https://img.shields.io/badge/size-62%20KB-green)]()
+[![Size](https://img.shields.io/badge/size-67%20KB-green)]()
+[![Version](https://img.shields.io/badge/version-v1.1.0-orange)]()
+[![Changelog](https://img.shields.io/badge/changelog-v1.1.0-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-orange)]()
 
 ---
@@ -78,6 +82,8 @@ SslStream.AuthenticateAsClient("github.com", ...)                      →  200 
 - **raw 自动改写**：`raw.githubusercontent.com` 直连被墙，自动改走 jsDelivr，失败再退 gh-proxy
 - **完整 HTTP 支持**：GET / POST / chunked / keep-alive / Range，保证登录态下的写操作（Star、Fork、评论）可用
 - **一键还原**：关闭时还原系统代理；提供 hosts 备份和证书卸载说明
+- **响应缓存**：无 Cookie 的 GET 响应缓存 90 秒，刷新/回退时大幅减少上游请求
+- **连接复用与 DNS 轮询**：上游 keep-alive + 轮询 hosts 里的多个 IP，避免被限流
 - **零依赖**：单文件 exe，只依赖 Windows 自带的 .NET Framework 4.x
 
 ---
