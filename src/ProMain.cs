@@ -23,6 +23,14 @@ namespace GhAccel
                 if (a0 == "--selftest") { SelfCheck(); return; }
                 if (a0 == "--off") { SysProxy.Restore(); return; }
                 if (a0 == "--on") { Environment.Exit(QuietOn()); return; }
+                if (a0 == "--serve")
+                {
+                    int rc = QuietOn();
+                    // QuietOn 返回后若还在跑说明异常，兜底阻塞
+                    Thread.Sleep(Timeout.Infinite);
+                    Environment.Exit(rc);
+                    return;
+                }
             }
 
             Application.EnableVisualStyles();
@@ -210,7 +218,30 @@ namespace GhAccel
                 try { Process.Start("https://github.com/"); } catch { }
             };
 
-            Application.Run();
+            // 用隐藏窗体做消息循环宿主：裸 Application.Run() 在没有窗体时会立即返回
+            Form host = new Form();
+            host.ShowInTaskbar = false;
+            host.FormBorderStyle = FormBorderStyle.None;
+            host.Size = new Size(1, 1);
+            host.StartPosition = FormStartPosition.Manual;
+            host.Location = new Point(-2000, -2000);
+            host.Opacity = 0;
+            host.Load += delegate { host.Hide(); };
+
+            try
+            {
+                Application.Run(host);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    File.AppendAllText(Path.Combine(dir, "proxy.log"),
+                        DateTime.Now.ToString("HH:mm:ss.fff") + "  FATAL " + ex + "\r\n");
+                }
+                catch { }
+            }
+
             GC.KeepAlive(refresh);
             GC.KeepAlive(tray);
             return 0;
