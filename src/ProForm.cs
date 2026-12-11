@@ -192,6 +192,24 @@ namespace GhAccel
             if (HostsUtil.Ensure(out herr)) Log("hosts 已更新 → " + herr);
             else Log("写 hosts 失败（需要用管理员运行）：" + herr);
 
+            // GUI 模式也写文件日志，方便出问题时排查
+            string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "proxy.log");
+            object logGate = new object();
+            try { File.WriteAllText(logPath, "=== gui on " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===\r\n"); }
+            catch { }
+            proxy.Log = delegate(string s)
+            {
+                try
+                {
+                    lock (logGate)
+                    {
+                        File.AppendAllText(logPath, DateTime.Now.ToString("HH:mm:ss.fff") + "  " + s + "\r\n");
+                    }
+                }
+                catch { }
+                SafeLog(s);
+            };
+
             try { proxy.Start(); }
             catch (Exception ex)
             {
@@ -373,8 +391,8 @@ namespace GhAccel
         void UpdateStatsCore()
         {
             if (!on) return;
-            lblInfo.Text = string.Format("状态：运行中　127.0.0.1:{0}　请求 {1}　已传 {2}",
-                proxy.Port, proxy.Reqs, Human(proxy.BytesOut));
+            lblInfo.Text = string.Format("状态：运行中　127.0.0.1:{0}　请求 {1}　已传 {2}　换IP {3}",
+                proxy.Port, proxy.Reqs, Human(proxy.BytesOut), proxy.IpSwitches);
         }
 
         static string Human(long b)
