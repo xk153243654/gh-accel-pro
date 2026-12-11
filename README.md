@@ -251,6 +251,8 @@ IP 可用性抽样（同一时刻）：
 ├── tools/
 │   ├── gen-cert.ps1          生成根 CA 与服务器证书
 │   ├── build.ps1             一键编译
+│   ├── publish.ps1           发布到 GitHub（REST API，无需 git）
+│   ├── upload_files.py       同上，Python 版（中文路径更稳）
 │   └── mkicon.py             生成程序图标
 └── assets/
     └── app.ico
