@@ -55,7 +55,7 @@ def api(method, url, body=None):
 
 import glob
 files = []
-for n in ('README.md', 'LICENSE', '.gitignore'):
+for n in ('README.md', 'LICENSE', '.gitignore', 'CHANGELOG.md'):
     if os.path.exists(os.path.join(ROOT, n)):
         files.append(n)
 for sub, pat in (('docs', '*.md'), ('src', '*.cs'), ('tools', '*'), ('assets', '*.ico')):
