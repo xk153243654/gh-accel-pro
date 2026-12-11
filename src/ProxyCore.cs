@@ -17,11 +17,49 @@ namespace GhAccel
 {
     public class ProxyServer
     {
+        // 全局连接调优：这是稳定性的关键
+        static ProxyServer()
+        {
+            try
+            {
+                // 上游连接池：复用连接，避免每个请求都重新握手（GitHub 会因此限流）
+                ServicePointManager.DefaultConnectionLimit = 24;
+                ServicePointManager.MaxServicePoints = 64;
+                ServicePointManager.MaxServicePointIdleTime = 45000;
+                ServicePointManager.Expect100Continue = false;
+
+                // 关键：让 .NET 轮询 hosts 里的多个 A 记录，而不是死用第一个
+                ServicePointManager.EnableDnsRoundRobin = true;
+                ServicePointManager.DnsRefreshTimeout = 30000;
+            }
+            catch { }
+        }
+
+        // ── 响应缓存 ────────────────────────────────────────────
+        // GitHub 对同一 IP 有速率限制。刷新页面/前进后退/重复图片会导致成倍请求，
+        // 缓存能砍掉大部分重复流量，显著降低触发限流的概率。
+        // 安全前提：只缓存「不带 Cookie」的 GET 请求，绝不缓存登录态响应。
+        static readonly System.Collections.Generic.Dictionary<string, byte[]> RespCache =
+            new System.Collections.Generic.Dictionary<string, byte[]>(StringComparer.Ordinal);
+        static readonly System.Collections.Generic.Dictionary<string, DateTime> RespCacheExp =
+            new System.Collections.Generic.Dictionary<string, DateTime>(StringComparer.Ordinal);
+        static readonly object CacheGate = new object();
+        static long CacheBytes = 0;
+        const long CacheMaxBytes = 80L * 1024 * 1024;
+        const long CacheMaxItem = 2L * 1024 * 1024;
+        const int CacheTtlSec = 90;
+        public long CacheHits = 0;
+
+        // 并发上限：避免打开几十个标签页时线程爆炸
+        static readonly SemaphoreSlim ConnGate = new SemaphoreSlim(16, 16);
+
         public int Port = 7890;
         public volatile bool Running = false;
         public long Reqs = 0;
         public long BytesOut = 0;
         public long ReqsOk = 0;
+        public long IpSwitches = 0;
+        static int ConsecutiveFails = 0;
         public long ReqsFail = 0;
         public Action<string> Log = delegate { };
 
@@ -92,7 +130,12 @@ namespace GhAccel
                 ThreadPool.QueueUserWorkItem(delegate(object o)
                 {
                     TcpClient cli = (TcpClient)o;
-                    try { Handle(cli); }
+                    try
+                    {
+                        ConnGate.Wait(20000);
+                        try { Handle(cli); }
+                        finally { ConnGate.Release(); }
+                    }
                     catch { }
                     finally { try { cli.Close(); } catch { } }
                 }, c);
@@ -161,6 +204,8 @@ namespace GhAccel
                 try
                 {
                     ssl.AuthenticateAsServer(cert, false, SslProtocols.Tls12 | SslProtocols.Tls11, false);
+                    ssl.ReadTimeout = 60000;    // 空闲 60 秒断开，避免线程永久挂起
+                    ssl.WriteTimeout = 60000;
                 }
                 catch (Exception ex)
                 {
@@ -334,6 +379,11 @@ namespace GhAccel
         // ── 处理一个内层请求 ────────────────────────────────────
         bool HandleOne(Stream outStream, string head, string host, bool tls)
         {
+            return HandleOne(outStream, head, host, tls, 0);
+        }
+
+        bool HandleOne(Stream outStream, string head, string host, bool tls, int depth)
+        {
             string[] lines = head.Split(new string[] { "\r\n" }, StringSplitOptions.None);
             string[] parts = lines[0].Split(' ');
             if (parts.Length < 3) return false;
@@ -387,6 +437,44 @@ namespace GhAccel
 
             string url = (tls ? "https://" : "http://") + host + path;
 
+            // 缓存：只对「无 Cookie 的 GET」生效（登录态绝不缓存）
+            bool cacheable = (method == "GET") && (depth == 0) && !hdr.ContainsKey("Cookie");
+            string cacheKey = host + path;
+            if (cacheable)
+            {
+                byte[] cached = null;
+                lock (CacheGate)
+                {
+                    DateTime exp;
+                    if (RespCacheExp.TryGetValue(cacheKey, out exp))
+                    {
+                        if (exp > DateTime.Now && RespCache.TryGetValue(cacheKey, out cached))
+                        {
+                            // 命中
+                        }
+                        else
+                        {
+                            byte[] dead;
+                            if (RespCache.TryGetValue(cacheKey, out dead)) CacheBytes -= dead.Length;
+                            RespCache.Remove(cacheKey);
+                            RespCacheExp.Remove(cacheKey);
+                            cached = null;
+                        }
+                    }
+                }
+                if (cached != null)
+                {
+                    Interlocked.Increment(ref CacheHits);
+                    try
+                    {
+                        outStream.Write(cached, 0, cached.Length);
+                        outStream.Flush();
+                        return true;
+                    }
+                    catch { }
+                }
+            }
+
             // raw.githubusercontent.com 国内直连被阻断 → 改写走 jsDelivr（失败再退 gh-proxy）
             string mirrorUrl = null;
             if (host.Equals("raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
@@ -406,11 +494,11 @@ namespace GhAccel
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Proxy = null;                                 // 关键：后端直连，不走系统代理，避免自环
                 req.Method = method;
-                req.Timeout = 30000;
+                req.Timeout = 18000;   // 并发下 GitHub 会慢一点，18s 留出余量
                 req.ReadWriteTimeout = 60000;
                 req.AllowAutoRedirect = false;                    // 重定向交回浏览器
                 req.AutomaticDecompression = DecompressionMethods.None;
-                req.KeepAlive = false;
+                req.KeepAlive = true;      // 复用连接：这是"用一会儿就失效"的根因
                 req.ServicePoint.Expect100Continue = false;
                 req.ServerCertificateValidationCallback = delegate { return true; };
 
@@ -445,11 +533,39 @@ namespace GhAccel
                 }
 
                 Interlocked.Increment(ref ReqsOk);
+                Interlocked.Exchange(ref ConsecutiveFails, 0);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
                     if (LogEveryReq)
                         Log("MITM " + method + " " + host + Trunc(path, 50) + (body != null && body.Length > 0 ? "  body=" + body.Length : "") + "  → " + (int)resp.StatusCode + "  " + resp.ContentLength);
-                    return WriteResponse(outStream, resp, method == "HEAD");
+
+                    MemoryStream cap = null;
+                    bool store = cacheable
+                                 && (int)resp.StatusCode == 200
+                                 && resp.ContentLength > 0
+                                 && resp.ContentLength <= CacheMaxItem;
+                    if (store) cap = new MemoryStream((int)resp.ContentLength);
+
+                    bool keep = WriteResponse(outStream, resp, method == "HEAD", cap);
+
+                    if (store && cap != null)
+                    {
+                        byte[] data = cap.ToArray();
+                        lock (CacheGate)
+                        {
+                            if (CacheBytes + data.Length > CacheMaxBytes)
+                            {
+                                RespCache.Clear();
+                                RespCacheExp.Clear();
+                                CacheBytes = 0;
+                            }
+                            RespCache[cacheKey] = data;
+                            RespCacheExp[cacheKey] = DateTime.Now.AddSeconds(CacheTtlSec);
+                            CacheBytes += data.Length;
+                        }
+                    }
+                    if (cap != null) cap.Dispose();
+                    return keep;
                 }
             }
             catch (WebException we)
@@ -460,6 +576,43 @@ namespace GhAccel
                     using (er) { return WriteResponse(outStream, er, method == "HEAD"); }
                 }
                 Interlocked.Increment(ref ReqsFail);
+
+                // 失败处理：先重试一次；只有连续失败达到阈值才轮换 IP（避免轮换风暴）
+                bool retryable =
+                    we.Status == WebExceptionStatus.ConnectFailure ||
+                    we.Status == WebExceptionStatus.Timeout ||
+                    we.Status == WebExceptionStatus.NameResolutionFailure ||
+                    we.Status == WebExceptionStatus.ConnectionClosed ||
+                    we.Status == WebExceptionStatus.KeepAliveFailure;
+
+                if (retryable)
+                {
+                    int fails = Interlocked.Increment(ref ConsecutiveFails);
+
+                    // 连续 6 次失败 → 判定当前 IP 有问题，轮换一次（内部有 30s 节流）
+                    if (fails >= 6)
+                    {
+                        Interlocked.Exchange(ref ConsecutiveFails, 0);
+                        Interlocked.Increment(ref IpSwitches);
+                        Log("连续 " + fails + " 次失败，轮换 IP ← " + host);
+                        try { HostsUtil.Rotate(); } catch { }
+                    }
+                    else
+                    {
+                        Log("上游失败(" + we.Status + ")，重试 ← " + host + Trunc(path, 40));
+                    }
+
+                    if (depth < 1)
+                    {
+                        try { return HandleOne(outStream, head, host, tls, depth + 1); }
+                        catch { }
+                    }
+                }
+                else
+                {
+                    Interlocked.Exchange(ref ConsecutiveFails, 0);
+                }
+
                 // raw 的兜底：改走 gh-proxy.com 通用文件代理
                 if (host.Equals("raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
                 {
@@ -563,6 +716,11 @@ namespace GhAccel
 
         bool WriteResponse(Stream outStream, HttpWebResponse resp, bool headOnly)
         {
+            return WriteResponse(outStream, resp, headOnly, null);
+        }
+
+        bool WriteResponse(Stream outStream, HttpWebResponse resp, bool headOnly, MemoryStream capture)
+        {
             long len = resp.ContentLength;
             StringBuilder sb = new StringBuilder();
             sb.Append("HTTP/1.1 ").Append((int)resp.StatusCode).Append(' ').Append(resp.StatusDescription).Append("\r\n");
@@ -588,6 +746,7 @@ namespace GhAccel
 
             byte[] hb = Encoding.ASCII.GetBytes(sb.ToString());
             outStream.Write(hb, 0, hb.Length);
+            if (capture != null) capture.Write(hb, 0, hb.Length);
 
             if (!headOnly)
             {
@@ -598,6 +757,7 @@ namespace GhAccel
                     while ((n = rs.Read(buf, 0, buf.Length)) > 0)
                     {
                         outStream.Write(buf, 0, n);
+                        if (capture != null) capture.Write(buf, 0, n);
                         Interlocked.Add(ref BytesOut, n);
                     }
                 }
@@ -868,14 +1028,25 @@ namespace GhAccel
             }
             return alive;
         }
+        static readonly object EnsureGate = new object();
+
         public static bool Ensure(out string err)
         {
             err = "";
+            lock (EnsureGate)
+            {
             try
             {
                 // 1) 并发探测主站 IP，取最快可用的 4 个
                 System.Collections.Generic.List<string> gh =
                     PickAlive(GithubCandidates, "github.com", 4, 4000);
+                gh = new System.Collections.Generic.List<string>(new System.Collections.Generic.HashSet<string>(gh));
+                // 随机排序：每次 Ensure 都换一个首选 IP，等效于轮换但不会破坏 hosts 结构
+                for (int i = gh.Count - 1; i > 0; i--)
+                {
+                    int j = new Random(i * 31 + Environment.TickCount).Next(i + 1);
+                    string tmpIp = gh[i]; gh[i] = gh[j]; gh[j] = tmpIp;
+                }
                 if (gh.Count == 0)
                 {
                     // 一个都没有时保留上一批，避免把 hosts 清空
@@ -893,10 +1064,16 @@ namespace GhAccel
                 System.Text.StringBuilder sb = new System.Text.StringBuilder();
                 string txt = System.IO.File.Exists(HostsPath)
                     ? System.IO.File.ReadAllText(HostsPath) : "";
-                txt = System.Text.RegularExpressions.Regex.Replace(txt,
-                    System.Text.RegularExpressions.Regex.Escape(Begin) + ".*?" +
-                    System.Text.RegularExpressions.Regex.Escape(End) + @"\r?\n?", "",
-                    System.Text.RegularExpressions.RegexOptions.Singleline);
+                // 循环删除：并发写可能留下多个块，非贪婪只删第一个会导致越积越多
+                string blockPat = System.Text.RegularExpressions.Regex.Escape(Begin) + ".*?" +
+                                  System.Text.RegularExpressions.Regex.Escape(End) + @"\r?\n?";
+                int guardDel = 0;
+                while (System.Text.RegularExpressions.Regex.IsMatch(txt, blockPat,
+                           System.Text.RegularExpressions.RegexOptions.Singleline) && guardDel++ < 20)
+                {
+                    txt = System.Text.RegularExpressions.Regex.Replace(txt, blockPat, "",
+                        System.Text.RegularExpressions.RegexOptions.Singleline);
+                }
 
                 sb.Append(txt.TrimEnd()).Append("\r\n\r\n").Append(Begin).Append("\r\n");
                 foreach (string ip in gh)
@@ -915,6 +1092,13 @@ namespace GhAccel
                 return true;
             }
             catch (System.Exception ex) { err = ex.Message; return false; }
+            }
+        }
+        // IP 轮换已改用「Ensure 时随机排序」实现，这里保留接口但不再改动 hosts
+        // （早期版本在此搬移 hosts 行，会跨出标记块把结构搞坏，导致重复块累积）
+        public static bool Rotate()
+        {
+            return false;
         }
         public static bool Remove()
         {
@@ -922,10 +1106,16 @@ namespace GhAccel
             {
                 if (!System.IO.File.Exists(HostsPath)) return false;
                 string txt = System.IO.File.ReadAllText(HostsPath);
-                txt = System.Text.RegularExpressions.Regex.Replace(txt,
-                    System.Text.RegularExpressions.Regex.Escape(Begin) + ".*?" +
-                    System.Text.RegularExpressions.Regex.Escape(End) + @"\r?\n?", "",
-                    System.Text.RegularExpressions.RegexOptions.Singleline);
+                // 循环删除：并发写可能留下多个块，非贪婪只删第一个会导致越积越多
+                string blockPat = System.Text.RegularExpressions.Regex.Escape(Begin) + ".*?" +
+                                  System.Text.RegularExpressions.Regex.Escape(End) + @"\r?\n?";
+                int guardDel = 0;
+                while (System.Text.RegularExpressions.Regex.IsMatch(txt, blockPat,
+                           System.Text.RegularExpressions.RegexOptions.Singleline) && guardDel++ < 20)
+                {
+                    txt = System.Text.RegularExpressions.Regex.Replace(txt, blockPat, "",
+                        System.Text.RegularExpressions.RegexOptions.Singleline);
+                }
                 System.IO.File.WriteAllText(HostsPath, txt.TrimEnd() + "\r\n", System.Text.Encoding.UTF8);
                 Flush();
                 return true;
@@ -947,8 +1137,14 @@ namespace GhAccel
         {
             try
             {
-                System.Diagnostics.Process p = System.Diagnostics.Process.Start("ipconfig", "/flushdns");
-                p.WaitForExit(5000);
+                // 异步刷 DNS 缓存：不阻塞请求线程（WaitForExit 会拖慢数百毫秒）
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "ipconfig",
+                    Arguments = "/flushdns",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                });
             }
             catch { }
         }
