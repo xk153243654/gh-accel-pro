@@ -3,6 +3,10 @@
 """把整个项目发布到 GitHub（Python 版，UTF-8 原生，中文路径更稳）\n\n用法: python tools/upload_files.py [owner/repo]\n默认 repo: xk153243654/gh-accel-pro\n"""
 import os, re, json, base64, sys
 import urllib.request, urllib.error
+
+# 直连，不走系统代理（系统代理可能指向未启动的本地端口）
+urllib.request.install_opener(
+    urllib.request.build_opener(urllib.request.ProxyHandler({})))
 from urllib.parse import quote
 
 ROOT = r'D:\gh-accel'
