@@ -2,6 +2,20 @@
 
 > 一个 **58 KB 的单文件 Windows 程序**。点一下开关，浏览器直接输入 `github.com` 就能正常访问——不用改链接、不用粘网址、不用装 VPN。
 
+## ⬇️ 直接下载使用
+
+**[GitHubAccelPro-v1.0.0.zip](https://github.com/xk153243654/gh-accel-pro/releases/download/v1.0.0/GitHubAccelPro-v1.0.0.zip)** · 43 KB
+
+```
+解压 → 右键 install.ps1「使用 PowerShell 运行」(管理员) → 双击 GitHubAccelPro.exe → 点「开启加速」
+```
+
+安装脚本会自动生成证书、导入受信任根、写好 hosts。**不需要装 .NET，不需要 VPN。**
+
+其他版本与更新日志见 [Releases](https://github.com/xk153243654/gh-accel-pro/releases)。
+
+---
+
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)]()
 [![.NET](https://img.shields.io/badge/.NET%20Framework-4.x-purple)]()
 [![Size](https://img.shields.io/badge/size-62%20KB-green)]()
